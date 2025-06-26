@@ -111,6 +111,7 @@ class SAC(OffPolicyAlgorithm):
         use_sde_at_warmup: bool = False,
         stats_window_size: int = 100,
         tensorboard_log: Optional[str] = None,
+        log_q_values: bool = False,
         policy_kwargs: Optional[dict[str, Any]] = None,
         verbose: int = 0,
         seed: Optional[int] = None,
@@ -152,6 +153,8 @@ class SAC(OffPolicyAlgorithm):
         self.ent_coef = ent_coef
         self.target_update_interval = target_update_interval
         self.ent_coef_optimizer: Optional[th.optim.Adam] = None
+
+        self.log_q_values = log_q_values
 
         if _init_setup_model:
             self._setup_model()
@@ -210,6 +213,12 @@ class SAC(OffPolicyAlgorithm):
         ent_coef_losses, ent_coefs = [], []
         actor_losses, critic_losses = [], []
 
+        next_q_values_list = []
+        target_q_values_list = []
+        current_q_values_list = []
+        rewards_list = []
+        dones_list = []
+
         for gradient_step in range(gradient_steps):
             # Sample replay buffer
             replay_data = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)  # type: ignore[union-attr]
@@ -258,6 +267,13 @@ class SAC(OffPolicyAlgorithm):
             # using action from the replay buffer
             current_q_values = self.critic(replay_data.observations, replay_data.actions)
 
+            if self.log_q_values:
+                next_q_values_list.append(next_q_values.cpu().numpy())
+                target_q_values_list.append(target_q_values.cpu().numpy())
+                current_q_values_list.append(th.cat(current_q_values, dim=1).cpu().detach().numpy())
+                rewards_list.append(replay_data.rewards.cpu().numpy())
+                dones_list.append(replay_data.dones.cpu().numpy())
+
             # Compute critic loss
             critic_loss = 0.5 * sum(F.mse_loss(current_q, target_q_values) for current_q in current_q_values)
             assert isinstance(critic_loss, th.Tensor)  # for type checker
@@ -288,6 +304,26 @@ class SAC(OffPolicyAlgorithm):
                 polyak_update(self.batch_norm_stats, self.batch_norm_stats_target, 1.0)
 
         self._n_updates += gradient_steps
+
+        if self.log_q_values:
+            # Flatten the list of arrays to a single array
+            next_q_values_list = np.array(next_q_values_list, dtype=np.float32).flatten()
+            target_q_values_list = np.array(target_q_values_list, dtype=np.float32).flatten()
+            current_q_values_list = np.array(current_q_values_list, dtype=np.float32).flatten()
+            # Log the Q-values
+            self.logger.record("train/q_values/next/mean", np.mean(next_q_values_list))
+            self.logger.record("train/q_values/next/min", np.min(next_q_values_list))
+            self.logger.record("train/q_values/next/max", np.max(next_q_values_list))
+            self.logger.record("train/q_values/target/mean", np.mean(target_q_values_list))
+            self.logger.record("train/q_values/target/min", np.min(target_q_values_list))
+            self.logger.record("train/q_values/target/max", np.max(target_q_values_list))
+            self.logger.record("train/q_values/current/mean", np.mean(current_q_values_list))
+            self.logger.record("train/q_values/current/min", np.min(current_q_values_list))
+            self.logger.record("train/q_values/current/max", np.max(current_q_values_list))
+            self.logger.record("train/rewards/mean", np.mean(rewards_list))
+            self.logger.record("train/rewards/min", np.min(rewards_list))
+            self.logger.record("train/rewards/max", np.max(rewards_list))
+            self.logger.record("train/dones/mean", np.mean(dones_list))
 
         self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
         self.logger.record("train/ent_coef", np.mean(ent_coefs))
